@@ -49,6 +49,7 @@ def _runner_kin():
     if not (Path(code) / "tools/g1/arm_ik.py").exists() or not Path(usd).exists():
         pytest.skip("no evaluate_sim_bmk checkout with tools/g1/arm_ik.py or no G1 USD")
     pxr = pytest.importorskip("pxr")
+    pytest.importorskip("pxr.Usd")                 # the attribute only exists once the submodule is imported
     sys.path.insert(0, code)
     try:
         from tools.g1.arm_ik import ArmKin
