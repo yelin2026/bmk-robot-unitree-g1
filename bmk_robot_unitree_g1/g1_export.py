@@ -95,7 +95,8 @@ def build(project_path: str, task_id: str, max_layouts: int = 5, dest: str = "",
             "card_validate": rep["validate"], "card_compile": rep["compile"], "t_max_s": rep.get("t_max_s"),
             "oracle_max_s": rep.get("oracle_max_s"),
             "runner": "evaluate_sim_bmk tools/g1/run_episode.py --scene /geniesim_assets/<scene_usd> --base floating",
-            "generator": {"repo": "https://github.com/yelin2026/generative-sim-bmk", "branch": "g1-nine", "commit": _code_version(REPO)},
+            "generator": {"repo": "create_bmk", "commit": _code_version(CORE),
+                          "plugin": {"repo": "bmk-robot-unitree-g1", "commit": _code_version(REPO)}},
             "requires": sorted(clo.outside)}
     (root / "BMK_PACKAGE.json").write_text(json.dumps(info, indent=1, ensure_ascii=False))
     (root / "README.md").write_text(readme(info, entries))
