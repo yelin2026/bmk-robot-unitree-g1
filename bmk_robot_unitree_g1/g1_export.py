@@ -95,6 +95,7 @@ def build(project_path: str, task_id: str, max_layouts: int = 5, dest: str = "",
             "card_validate": rep["validate"], "card_compile": rep["compile"], "t_max_s": rep.get("t_max_s"),
             "oracle_max_s": rep.get("oracle_max_s"),
             "runner": "evaluate_sim_bmk tools/g1/run_episode.py --scene /geniesim_assets/<scene_usd> --base floating",
+            "reference_env": {k: str(v) for k, v in (p.raw.get("g1_episode_env") or {}).items()},
             "generator": {"repo": "create_bmk", "commit": _code_version(CORE),
                           "plugin": {"repo": "bmk-robot-unitree-g1", "commit": _code_version(REPO)}},
             "requires": sorted(clo.outside)}
@@ -116,13 +117,16 @@ def readme(info: dict, entries: list) -> str:
     rows = "\n".join(f"| {x['layout']} | {x['task']} | {x['ref']['duration_s']} | {x['ref']['successes']}/{x['ref']['tries']} |"
                      for x in entries)
     nulls = "、".join(f"{k}：{'判失败' if v['ok'] else '未通过'}（{v['end_reason']}）" for k, v in info["null_policies"].items())
+    re_ = info.get("reference_env") or {}
+    env = "".join(f"{k}={v} " for k, v in re_.items())
+    envd = "、".join(f"`{k}={v}`" for k, v in re_.items()) or "无（默认）"
     return f"""# {info['project']}（宇树 G1 评测包）
 
 - 机器人：宇树 G1 29 自由度 + Dex1 两指手，行走（GEAR-SONIC，unitree_g1_loco）。
 - 任务：{e0['instruction_zh'] or e0['instruction']}
 - 模板：{info['template']}；layout：{', '.join(info['layouts'])}（参考解全部成功；该任务全部 layout 中参考解成功 {info['ref_success_all_layouts']}）。
 - 空策略：{nulls}。判定卡 validate {info['card_validate']}，compile {info['card_compile']}；t_max {info['t_max_s']} s（参考解最长 {info['oracle_max_s']} s × 2）。
-- 生成代码：generative-sim-bmk 分支 `g1-nine`，{info['generator']['commit']}。
+- 生成代码：generative-sim-bmk {info['generator']['commit']}，插件 bmk-robot-unitree-g1 {info['generator'].get('plugin', {}).get('commit', '')}。
 
 | layout | 任务名 | 参考解用时 (s) | 参考解成功 / 次数 |
 |---|---|---|---|
@@ -136,7 +140,7 @@ def readme(info: dict, entries: list) -> str:
 - 单个 layout（自己的策略服务在 `<host:port>`）：
   `BMK_SPEC=<spec> BMK_CONTRACT=<contract> BMK_BINDINGS='<bindings json>' python3 tools/g1/run_episode.py --task <task> --scene /geniesim_assets/<scene_usd> --base floating --policy <host:port> --max-s <t_max_steps / control_hz>`
 - 批量（Agent2Act 等）：`MANIFEST={info['manifest']} bash tools/g1/a2a/devbox_batch.sh ...`（evaluate_sim_bmk main >= 8af29f9）。
-- 参考解（对比 SONIC 和收尾策略 `REACH_POLICY=1`）：generative-sim-bmk `tools/g1_episode.sh <manifest_g1.json> <task> <out_dir> <port> oracle <gpu>`，计划文件在 `ref/plans/`。
+- 参考解（纯 SONIC）：generative-sim-bmk `{env}robots/unitree_g1/tools/g1_episode.sh <manifest_g1.json> <task> <out_dir> <port> oracle <gpu>`，计划文件在 `ref/plans/`。验收时参考解的环境变量：{envd}。
 """
 
 

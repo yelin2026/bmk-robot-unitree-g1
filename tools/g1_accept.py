@@ -7,7 +7,12 @@ bmk_robot_unitree_g1/oracle_server.py).
   .venv/bin/python robots/unitree_g1/tools/g1_accept.py run P.yaml [P2.yaml ...] --slots simhost-a:0,1,2,3 simhost-b:1,2,3 [--per-gpu 2]
   .venv/bin/python robots/unitree_g1/tools/g1_accept.py report P.yaml [...]        # re-read the run results, write the report
   .venv/bin/python robots/unitree_g1/tools/g1_accept.py status P.yaml [...]
+  .venv/bin/python tools/g1_accept.py settle P.yaml [...] --slot mm-dev8:0   # physics settle gate (before run)
 
+`settle` (12-08): tools/g1_settle_check.py on one sim host GPU: every layout's scene objects (robot off) for SETTLE_S
+of physics; a layout whose objects move more than SETTLE_TOL_M is unstable (PLC-3: the riser stack shoved the cola
+out of the cart during the runner's 0.5 s settle). Writes <out>/artifacts/g1_accept/settle.json; `run` skips the
+unstable layouts (--ignore-settle runs them), `report` lists them and never accepts them.
 What `run` does per project (all projects share one queue and the slots):
   oracle   every layout of manifest_g1.json: reference solution (oracle_server_g1 --policy oracle), up to --oracle-tries
            episodes until one succeeds (all tries recorded)
@@ -47,6 +52,7 @@ PLUGIN_REL = os.environ.get("G1_PLUGIN_REL", "robots/unitree_g1")      # this re
 NULLS = ("stand_still", "declare_done", "flail")
 PORT_BASE = int(os.environ.get("G1_PORT_BASE", "23100"))
 LOCK = threading.Lock()
+SETTLE_S, SETTLE_TOL_M = 1.0, 0.01
 
 
 def log(msg):
@@ -109,7 +115,9 @@ def read_result(host, W):
 class Job:
     def __init__(self, ctx, e, policy, tag):
         self.ctx, self.e, self.policy, self.tag = ctx, e, policy, tag
-        self.W = run_dir(ctx, e["task"], tag)
+        # one fresh dir per attempt: a launch retried after an ssh error (rc 255) whose command did run must not wipe
+        # and restart the running episode (12-07: logs deleted, two episodes on one dir / port)
+        self.W = run_dir(ctx, e["task"], f"{tag}_{time.strftime('%m%d%H%M%S')}_{id(self) % 1000:03d}")
         self.res = None
 
 
@@ -120,9 +128,12 @@ def launch_and_wait(job, host, gpu, port, video):
     env = f"SIM={SIM} EVAL_CODE={EVAL_CODE} BMKGEN_CODE={BMKGEN_CODE} VIDEO={video} MAP_FROM={MAP_FROM} MAP_TO={MAP_TO}"
     for k, v in (job.ctx.p.raw.get("g1_episode_env") or {}).items():
         env += f" {k}={shlex.quote(str(v))}"
-    cmd = (f"rm -rf {W} && mkdir -p {W} && cd {W} && {env} setsid nohup bash {BMKGEN_CODE}/{PLUGIN_REL}/tools/g1_episode.sh "
-           f"{man} {job.e['task']} {W} {port} {job.policy} {gpu} > {W}/launch.log 2>&1 < /dev/null & echo ok")
-    rc, out = sh(host, cmd)
+    # only the episode goes to the background, in its own subshell with its own fds (`a && b && c > log &` backgrounded
+    # the whole AND-list with ssh's stdout open: ssh waited, timed out, sh() retried -> rm -rf of the running episode's
+    # dir and a second sim on the same port; g1-nine 12-08 / r1_accept 8a84e7d). One try.
+    cmd = (f"rm -rf {W} && mkdir -p {W} && cd {W} && ( {env} setsid nohup bash {BMKGEN_CODE}/{PLUGIN_REL}/tools/g1_episode.sh "
+           f"{man} {job.e['task']} {W} {port} {job.policy} {gpu} > {W}/launch.log 2>&1 < /dev/null & ) ; echo ok")
+    rc, out = sh(host, cmd, tries=1)
     if "ok" not in out:
         return {"end_reason": "launch_failed", "detail": out[-300:]}
     t0 = time.time()
@@ -178,13 +189,91 @@ def results_path(ctx):
     return p / "runs.json"
 
 
+def stale_on_host(ctx, host):
+    """files the sim host reads (manifest, task USDs, s0 / s1 / s1b asset layers) whose CPFS copy differs from <out>
+    (12-08 PLC-1: a rebuild that did not reach the CPFS left the old open-box carton colliders in the sim, the settle
+    check reported 0/6 for a layout set that was 6/6 stable)"""
+    import hashlib
+    rel = ["manifest_g1.json"] + [str(f.relative_to(ctx.out)) for d in ("artifacts/s0_ingest", "artifacts/s1_annotate",
+                                                                        "artifacts/s1b_physics", "g1_tasks")
+                                  for f in sorted((ctx.out / d).rglob("*.usd*")) if f.is_file()]
+    want = {r: hashlib.md5((ctx.out / r).read_bytes()).hexdigest() for r in rel}
+    py = ("import hashlib,json,sys,os\nb=sys.argv[1];w=json.loads(sys.stdin.read())\n"
+          "print(json.dumps([r for r,h in w.items() if not os.path.exists(b+'/'+r) or "
+          "hashlib.md5(open(b+'/'+r,'rb').read()).hexdigest()!=h]))")
+    for _ in range(4):
+        try:
+            r = subprocess.run(["ssh", "-o", "ConnectTimeout=20", host,
+                                f"/usr/bin/python3.12 -c {shlex.quote(py)} {shlex.quote(m(ctx.out))}"],
+                               input=json.dumps(want), capture_output=True, text=True, timeout=180)
+            if r.returncode == 0:
+                return json.loads(r.stdout.strip().splitlines()[-1])
+        except (subprocess.TimeoutExpired, ValueError, IndexError):
+            pass
+        time.sleep(5)
+    return ["<could not check the host copy>"]
+
+
+def settle_path(ctx):
+    return ctx.out / "artifacts" / "g1_accept" / "settle.json"
+
+
+def unstable_layouts(ctx):
+    f = settle_path(ctx)
+    if not f.exists():
+        return {}
+    rep = json.loads(f.read_text())
+    return {L: v["worst_m"] for L, v in rep.get("layouts", {}).items() if not v.get("stable")}
+
+
+def cmd_settle(a):
+    host, gpu = a.slot.split(":")
+    for p in a.projects:
+        ctx, man = load(p)
+        stale = stale_on_host(ctx, host)
+        if stale:
+            log(f"{ctx.p.name}: the CPFS copy on {host} differs from {ctx.out} ({len(stale)} files, e.g. {stale[:3]}): "
+                f"sync it first")
+            continue
+        W = f"{m(ctx.out)}/g1_runs/_settle"
+        out = f"{W}/settle.json"
+        cmd = (f"mkdir -p {W} && rm -f {out} && cd {BMKGEN_CODE} && {SIM}/bin/geniesim-host-env.sh python3 "
+               f"{PLUGIN_REL}/tools/g1_settle_check.py {m(ctx.out)}/manifest_g1.json --code {EVAL_CODE} --gpu {gpu} "
+               f"--settle-s {SETTLE_S} --tol {SETTLE_TOL_M} --out {out} > {W}/settle.log 2>&1")
+        log(f"{ctx.p.name}: settle check on {host}:{gpu}")
+        sh(host, f"setsid nohup bash -c {shlex.quote(cmd)} < /dev/null > /dev/null 2>&1 &", timeout=60)
+        for _ in range(240):
+            time.sleep(15)
+            rc, txt = sh(host, f"test -f {out} && cat {out} || (grep -c Traceback {W}/settle.log; true)", timeout=60)
+            if rc == 0 and txt.strip().startswith("{"):
+                break
+            if rc == 0 and txt.strip() not in ("", "0"):
+                rc2, t2 = sh(host, f"tail -20 {W}/settle.log")
+                log(f"{ctx.p.name}: settle check failed:\n{t2}")
+                break
+        else:
+            log(f"{ctx.p.name}: settle check timed out")
+            continue
+        if not txt.strip().startswith("{"):
+            continue
+        settle_path(ctx).parent.mkdir(parents=True, exist_ok=True)
+        settle_path(ctx).write_text(txt)
+        rep = json.loads(txt)
+        bad = {L: v["worst_m"] for L, v in rep["layouts"].items() if not v["stable"]}
+        log(f"{ctx.p.name}: {len(rep['layouts']) - len(bad)}/{len(rep['layouts'])} layouts stable; unstable {bad}")
+
+
 def cmd_run(a):
     projs = [load(p) for p in a.projects]
     slots = []
     for s in a.slots:
         host, gpus = s.split(":")
+        per = a.per_gpu
+        if "@" in gpus:
+            gpus, per = gpus.split("@")
+            per = int(per)
         for g in gpus.split(","):
-            for k in range(a.per_gpu):
+            for k in range(per):
                 slots.append((host, g))
     q = queue.Queue()
     store = {}
@@ -222,8 +311,11 @@ def cmd_run(a):
             q.put(Job(ctx, tgt, pol, f"null_{pol}"))
 
     for ctx, man in projs:
+        bad = {} if a.ignore_settle else unstable_layouts(ctx)
+        if bad:
+            log(f"{ctx.p.name}: skipping unstable layouts (settle.json) {bad}")
         for e in man:
-            if not want(e):
+            if not want(e) or e["layout"] in bad:
                 continue
             rs = runs_of(ctx, e)
             if any(r.get("success") for r in rs["oracle"]) and not a.rerun_oracle:
@@ -233,6 +325,10 @@ def cmd_run(a):
         for tid in sorted({e["task_id"] for e in man if want(e)}):
             if pending.get((ctx.p.name, tid), 0) == 0:
                 enqueue_nulls(ctx, man, tid)
+    for ctx, man in projs:
+        stale = stale_on_host(ctx, slots[0][0])
+        if stale:
+            sys.exit(f"{ctx.p.name}: the CPFS copy differs from {ctx.out} ({len(stale)} files, e.g. {stale[:3]}): sync it first")
     log(f"{q.qsize()} episodes queued on {len(slots)} slots")
     mans = {ctx.p.name: man for ctx, man in projs}
 
@@ -260,9 +356,22 @@ def cmd_run(a):
             ok = r.get("success") if job.policy == "oracle" else null_ok(e["template"], r, job.policy)
             log(f"[{host}:{gpu}#{i}] {ctx.p.name} {e['task']} {job.policy} -> {'OK' if ok else 'FAIL'} "
                 f"({r.get('end_reason')} {r.get('failure_tags')} steps {r.get('steps_used')} wall {r.get('wall_s')})")
+            crashed = r.get("end_reason") in ("no_result", "launch_failed", "wall_timeout")
+            if crashed:                       # Isaac died at start (devbox pid limit: many Kit starts at once): not a try
+                with LOCK:
+                    rs = runs_of(ctx, e)
+                    if job.policy == "oracle":
+                        rs["oracle"].remove(r)
+                    rs.setdefault("crashes", []).append(r)
+                    n_crash = len(rs["crashes"])
+                save(ctx)
+                if n_crash <= a.crash_retries:
+                    time.sleep(30)
+                    q.put(Job(ctx, e, job.policy, job.tag + "c"))
+                    continue
             if job.policy == "oracle":
                 tries = len(runs_of(ctx, e)["oracle"])
-                if not r.get("success") and tries < a.oracle_tries:
+                if not r.get("success") and tries < a.oracle_tries and not crashed:
                     q.put(Job(ctx, e, "oracle", f"oracle_{tries}"))
                 else:
                     with LOCK:
@@ -292,18 +401,23 @@ def report(ctx, man, apply_tmax=False):
     from bmkgen import rules
     from bmkgen.stages import s9_judge
     store = json.loads(results_path(ctx).read_text()) if results_path(ctx).exists() else {}
+    bad = unstable_layouts(ctx)
     tasks = {}
     for e in man:
         rs = store.get(e["task"]) or {"oracle": [], "nulls": {}}
         t = tasks.setdefault(e["task_id"], {"template": e["template"], "layouts": {}, "nulls": {}, "spec": e["spec"],
                                             "contract": e.get("contract"), "control_hz": e["control_hz"]})
         succ = [r for r in rs["oracle"] if r.get("success")]
-        t["layouts"][e["layout"]] = {"task": e["task"], "ok": bool(succ), "tries": len(rs["oracle"]),
+        t["layouts"][e["layout"]] = {"task": e["task"], "ok": bool(succ) and e["layout"] not in bad,
+                                     "unstable_m": bad.get(e["layout"]), "tries": len(rs["oracle"]),
                                      "successes": len(succ),
                                      "runs": [{k: r.get(k) for k in ("success", "end_reason", "failure_tags", "steps_used",
                                                                      "wall_s", "run_dir", "first_failed_step")} for r in rs["oracle"]]}
         for pol, r in (rs.get("nulls") or {}).items():
-            t["nulls"][pol] = {"layout": e["layout"], "ok": null_ok(e["template"], r, pol),
+            ok = null_ok(e["template"], r, pol)
+            if ok is None and (t["nulls"].get(pol) or {}).get("ok") is not None:
+                continue                      # a judged result (any layout) wins over a run that crashed
+            t["nulls"][pol] = {"layout": e["layout"], "ok": ok,
                                **{k: r.get(k) for k in ("success", "end_reason", "failure_tags", "run_dir")}}
     out = {}
     for tid, t in tasks.items():
@@ -375,6 +489,7 @@ def main():
     r.add_argument("--slots", nargs="+", required=True, help="host:gpu,gpu ... (e.g. simhost-a:0,1,2,3)")
     r.add_argument("--per-gpu", type=int, default=2)
     r.add_argument("--oracle-tries", type=int, default=2)
+    r.add_argument("--crash-retries", type=int, default=4, help="episodes that crashed at start, per layout")
     r.add_argument("--tasks", default="", help="task ids (comma list)")
     r.add_argument("--layouts", default="", help="layout names (comma list)")
     r.add_argument("--video", type=int, default=0)
@@ -384,12 +499,16 @@ def main():
     r.add_argument("--rerun-nulls", action="store_true")
     r.add_argument("--no-nulls", action="store_true")
     r.add_argument("--apply-tmax", action="store_true")
+    r.add_argument("--ignore-settle", action="store_true", help="run layouts settle.json marks unstable")
+    st = sub.add_parser("settle")
+    st.add_argument("projects", nargs="+")
+    st.add_argument("--slot", required=True, help="host:gpu (e.g. mm-dev8:0)")
     for name in ("report", "status"):
         s = sub.add_parser(name)
         s.add_argument("projects", nargs="+")
         s.add_argument("--apply-tmax", action="store_true")
     a = ap.parse_args()
-    {"run": cmd_run, "report": cmd_report, "status": cmd_status}[a.cmd](a)
+    {"run": cmd_run, "report": cmd_report, "status": cmd_status, "settle": cmd_settle}[a.cmd](a)
 
 
 if __name__ == "__main__":
