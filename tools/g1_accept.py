@@ -117,7 +117,7 @@ def launch_and_wait(job, host, gpu, port, video):
     W = job.W
     man = m(job.ctx.out / "manifest_g1.json")
     max_s = round(job.e["t_max_steps"] / job.e["control_hz"])
-    env = f"EVAL_CODE={EVAL_CODE} BMKGEN_CODE={BMKGEN_CODE} VIDEO={video} MAP_FROM={MAP_FROM} MAP_TO={MAP_TO}"
+    env = f"SIM={SIM} EVAL_CODE={EVAL_CODE} BMKGEN_CODE={BMKGEN_CODE} VIDEO={video} MAP_FROM={MAP_FROM} MAP_TO={MAP_TO}"
     for k, v in (job.ctx.p.raw.get("g1_episode_env") or {}).items():
         env += f" {k}={shlex.quote(str(v))}"
     cmd = (f"rm -rf {W} && mkdir -p {W} && cd {W} && {env} setsid nohup bash {BMKGEN_CODE}/{PLUGIN_REL}/tools/g1_episode.sh "
